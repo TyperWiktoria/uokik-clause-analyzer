@@ -18,4 +18,4 @@ Aplikacja do automatycznej analizy i prewencyjnego triażu umów konsumenckich (
 \`\`\`bash 
 python3 -m venv venv
 source venv/bin/activate # Linux/macOS 
-# venv\\Scripts\\activate # Windows
+ venv\\Scripts\\activate # Windows
