@@ -1,21 +1,20 @@
-\# UOKiK Clause Analyzer
-Aplikacja do automatycznej analizy i prewencyjnego triażu umów konsumenckich (B2C) pod kątem klauzul niedozwolonych (abuzywnych).
-## 🚀 Architektura i Założenia 
-- \*\*Silnik NLP:\*\* Deterministyczne wyszukiwanie podobieństwa kosinusowego (TF-IDF) z korpusem decyzji UOKiK.
-- \*\*Baza Danych:\*\* PostgreSQL w 3\. postaci normalnej (3NF).
-- \*\*Interfejs:\*\* Streamlit (GUI z prezentacją wyników w skali kolorów).
-- \*\*Bezpieczeństwo i RODO:\*\* Przetwarzanie umów wyłącznie w ulotnej pamięci RAM sesji (brak zapisu treści umów w bazie SQL).
-## 📁 Struktura Projektu
-- \`database/\` - Schemat bazy PostgreSQL (3NF).
-- \`docs/\` - Dokumentacja projektowa, w tym ADR oraz specyfikacja wymagań.
-- \`src/etl/\` - Potok pobierania i przetwarzania danych ze zbioru Zenodo 11197764\.
-- \`src/engine/\` - Silnik wyszukiwania podobieństw tekstowych.
-- \`src/db/\` - Warstwa połączenia z bazą PostgreSQL.
-- \`src/app.py\` - Główny plik aplikacji Streamlit.
-- \`tests/\` - Zbiór testowy (Gold Standard - 30 umów) i skrypty ewaluacji miary F1\.
-## 🛠️ Instalacja i Uruchomienie 
-1\. Stwórz i aktywuj środowisko wirtualne: 
-\`\`\`bash 
-python3 -m venv venv
-source venv/bin/activate # Linux/macOS 
- venv\\Scripts\\activate # Windows
+# UOKiK Clause Analyzer
+ 
+Wstępna analiza umów konsumenckich: wyszukiwanie zapisów podobnych do klauzul z rejestru UOKiK. Wynik nie jest poradą prawną.
+ 
+## Dane
+Zenodo 11197764 (Dadas i in.), licencja CC BY-NC-SA 4.0. Danych nie ma w repozytorium: pobierz `clause_dataset.zip` do `data/`.
+Do bazy trafiają klauzule ABUSIVE ze źródła rejestr.uokik.gov.pl. Zbiór nie zawiera branży, sygnatur, dat ani artykułów KC,
+dlatego wyniki odsyłają ogólnie do art. 385¹–385³ KC.
+ 
+## Struktura
+- `database/schema_3nf.sql` – schemat (uruchomienie usuwa stare tabele)
+- `src/etl/etl_zenodo.py` – import z rozliczeniem rekordów
+- `src/db/connection.py` – dostęp tylko do odczytu
+- `src/engine/`, `src/app.py` – silnik i interfejs (w budowie)
+ 
+## Uruchomienie (Windows, PowerShell)
+1. Utwórz bazę `uokik_db` i uruchom w niej `database/schema_3nf.sql`.
+2. `pip install -r requirements.txt`
+3. `$env:DATABASE_URL="postgresql://postgres:<hasło>@localhost:5432/uokik_db"`
+4. `python src/etl/etl_zenodo.py data\clause_dataset.zip`
