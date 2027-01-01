@@ -1,11 +1,16 @@
-\# Instrukcje Architektoniczne dla AI (Vibe Coding Rules) 
-1\. Architektura i Prawny Determinizm (ADR-001): 
-- NIE UŻYWAJ generatywnych modeli LLM do pisania porad prawnych (ryzyko halucynacji). 
-- Analizę opieraj wyłącznie na porównywaniu zdań z bazą klauzul wzorcowych UOKiK przy użyciu wektoryzacji (TF-IDF) i podobieństwa kosinusowego. 
-- Ostateczna ocena kontekstu zawsze należy do człowieka (Human-in-the-Loop). 
-2\. Baza Danych i Potok ETL (ADR-002 &amp; W-03): 
-- Używaj relacyjnej bazy PostgreSQL w 3\. postaci normalnej (3NF) zdefiniowanej w \`database/schema\_3nf.sql\`. 
-- Potok \`src/etl/etl\_zenodo.py\` musi realizować 100% rozliczenia rekordów (Record Accounting). 
-3\. RODO i Prywatność (ADR-003 &amp; W-06): 
-- Wklejane umowy konsumenckie B2C są przetwarzane WYŁĄCZNIE w ulotnej pamięci RAM (Streamlit session\_state). 
-- Żadna treść umowy wprowadzana przez konsumenta NIE MOŻE być zapisywana w trwałej bazie SQL.
+# Instrukcje architektoniczne dla AI
+
+1. Determinizm (ADR-001)
+- Nie używaj generatywnych LLM do porad prawnych.
+- Analiza: TF-IDF + podobieństwo kosinusowe z klauzulami z bazy. Ocena należy do człowieka.
+
+2. Dane (ADR-002)
+- Jedyne źródło klauzul: Zenodo 11197764 (uuid, text, label, sourceName).
+- Baza wzorcowa: ABUSIVE ze źródła rejestr.uokik.gov.pl. Schemat: database/schema_3nf.sql.
+- ETL: wejściowe = zaakceptowane + odrzucone (z kodem).
+- Nie zgaduj branży, sygnatury, daty ani artykułu KC. Artykuł pokazuj tylko,
+  gdy ręcznie przypisano go w klauzule_artykuly; w pozostałych przypadkach
+  podaj ogólne odesłanie do art. 385(1)-385(3) KC.
+
+3. Prywatność (ADR-003)
+- Tekst umowy nie jest trwale zapisywany. Aplikacja łączy się kontem tylko do odczytu.

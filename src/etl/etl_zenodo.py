@@ -1,381 +1,164 @@
+"""ETL: Zenodo 11197764 (clause_dataset.zip) -> PostgreSQL (3NF).
 
-"""
-SKRYPT ETL:
-Wczytanie i walidacja zbioru Zenodo (11197764)
-do bazy PostgreSQL (3NF)
+Rozliczalność (ADR-002): wejściowe = zaakceptowane + odrzucone (z kodem).
+Do bazy wzorcowej trafiają klauzule ABUSIVE z wybranego źródła.
+Ponowne uruchomienie nie tworzy duplikatów i nie usuwa ręcznych przypisań.
+
+Użycie: python src/etl/etl_zenodo.py data/clause_dataset.zip [--dry-run]
+Połączenie: zmienna DATABASE_URL (konto z prawem zapisu).
 """
 
-import sys
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
 import os
+import sys
+import uuid
+import zipfile
+from collections import Counter
+from pathlib import Path
+from typing import Any
 
-import pandas as pd
+import psycopg2
+from psycopg2.extras import execute_values
 
-from sqlalchemy import create_engine, text
+DATA_FILE = "clauses.jsonl"
+REGISTER = "rejestr.uokik.gov.pl"
+DEFAULT_DSN = "postgresql://postgres:postgres@localhost:5432/uokik_db"
 
-
-# =============================================================================
-# KONFIGURACJA BAZY DANYCH
-# =============================================================================
-
-DB_URI = os.getenv(
-    "DATABASE_URL",
-    "postgresql://postgres:postgres@localhost:5432/uokik_db"
-)
+Clause = tuple[str, str, str]  # uuid, treść, źródło
+Rejection = tuple[int, str, str]  # numer rekordu, uuid, kod
 
 
-# =============================================================================
-# FUNKCJA: POŁĄCZENIE Z BAZĄ DANYCH
-# =============================================================================
+def read_lines(path: Path) -> list[str]:
+    """Czyta niepuste linie z ZIP-a lub z rozpakowanego pliku JSONL."""
+    if path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            raw = archive.read(DATA_FILE)
+    else:
+        raw = path.read_bytes()
+    # split po "\n": splitlines() dzieliłby też na U+2028 wewnątrz tekstu
+    return [x for x in raw.decode("utf-8-sig").split("\n") if x.strip()]
 
-def connect_db():
+
+def check(item: Any, source: str) -> tuple[str | None, Clause | None]:
+    """Waliduje rekord; zwraca (kod odrzucenia, None) lub (None, klauzula)."""
+    keys = ("uuid", "text", "label", "sourceName")
+    if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in keys):
+        return "MISSING_FIELD", None
+    if source != "all" and item["sourceName"] != source:
+        return "OTHER_SOURCE", None
+    if item["label"] != "ABUSIVE":
+        return "NOT_ABUSIVE", None
     try:
-        engine = create_engine(DB_URI)
-
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1;"))
-
-        print("[OK] Połączono z bazą PostgreSQL.")
-
-        return engine
-
-    except Exception as e:
-        print(f"[BŁĄD] Nie można połączyć się z bazą danych: {e}")
-
-        return None
+        key = str(uuid.UUID(item["uuid"]))
+    except ValueError:
+        return "INVALID_UUID", None
+    text = " ".join(item["text"].replace("\x00", "").split())
+    if not text:
+        return "EMPTY_TEXT", None
+    if "\ufffd" in text:
+        return "BROKEN_ENCODING", None
+    return None, (key, text, item["sourceName"])
 
 
-# =============================================================================
-# FUNKCJA: GŁÓWNY PROCES ETL
-# =============================================================================
+def transform(lines: list[str], source: str) -> tuple[list[Clause], list[Rejection]]:
+    """Dzieli rekordy na zaakceptowane i odrzucone."""
+    accepted: list[Clause] = []
+    rejected: list[Rejection] = []
+    seen_ids: set[str] = set()
+    seen_texts: set[str] = set()
+    for number, line in enumerate(lines, 1):
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            rejected.append((number, "", "INVALID_JSON"))
+            continue
+        code, clause = check(item, source)
+        if clause:
+            if clause[0] in seen_ids:
+                code = "DUPLICATE_UUID"
+            elif clause[1].casefold() in seen_texts:
+                code = "DUPLICATE_TEXT"
+        if code:
+            rejected.append((number, str(item.get("uuid", "")) if isinstance(item, dict) else "", code))
+            continue
+        seen_ids.add(clause[0])
+        seen_texts.add(clause[1].casefold())
+        accepted.append(clause)
+    return accepted, rejected
 
-def run_etl(file_path):
 
-    print(
-        f"=== ROZPOCZĘCIE PROCESU ETL DLA PLIKU: {file_path} ==="
-    )
-
-    # -------------------------------------------------------------------------
-    # KROK 1: SPRAWDZENIE ISTNIENIA PLIKU
-    # -------------------------------------------------------------------------
-
-    if not os.path.exists(file_path):
-        print(f"[BŁĄD] Plik {file_path} nie istnieje.")
-        return
-
-    # -------------------------------------------------------------------------
-    # KROK 2: WCZYTYWANIE DANYCH
-    # -------------------------------------------------------------------------
-
-    print("[1/5] Wczytywanie danych...")
-
-    if file_path.endswith(".csv"):
-
-        df = pd.read_csv(file_path)
-
-    elif file_path.endswith(".json") or file_path.endswith(".jsonl"):
-
-        df = pd.read_json(
-            file_path,
-            lines=file_path.endswith(".jsonl")
-        )
-
-    else:
-
-        print("[BŁĄD] Nieobsługiwany format pliku.")
-        return
-
-    # -------------------------------------------------------------------------
-    # IDENTYFIKACJA KOLUMN
-    # -------------------------------------------------------------------------
-
-    col_text = next(
-        (
-            c for c in [
-                "text",
-                "tresc",
-                "klauzula",
-                "clause_text"
-            ]
-            if c in df.columns
-        ),
-        None
-    )
-
-    col_industry = next(
-        (
-            c for c in [
-                "industry",
-                "branza",
-                "kategoria",
-                "sector"
-            ]
-            if c in df.columns
-        ),
-        None
-    )
-
-    col_sig = next(
-        (
-            c for c in [
-                "signature",
-                "sygnatura",
-                "decyzja",
-                "case_number"
-            ]
-            if c in df.columns
-        ),
-        None
-    )
-
-    col_id = next(
-        (
-            c for c in [
-                "id",
-                "uokik_id",
-                "id_uokik"
-            ]
-            if c in df.columns
-        ),
-        None
-    )
-
-    # -------------------------------------------------------------------------
-    # WALIDACJA KOLUMN
-    # -------------------------------------------------------------------------
-
-    if not col_text:
-        print("[BŁĄD] Brak kolumny z treścią klauzuli.")
-        return
-
-    # -------------------------------------------------------------------------
-    # CZYSZCZENIE DANYCH
-    # -------------------------------------------------------------------------
-
-    df[col_text] = (
-        df[col_text]
-        .astype(str)
-        .str.strip()
-    )
-
-    df = df[df[col_text] != ""].copy()
-
-    if col_industry:
-
-        df[col_industry] = (
-            df[col_industry]
-            .fillna("Inne / Niezdefiniowana")
-            .astype(str)
-            .str.strip()
-        )
-
-    else:
-
-        df["branza_clean"] = "Inne / Niezdefiniowana"
-        col_industry = "branza_clean"
-
-    if col_sig:
-
-        df[col_sig] = (
-            df[col_sig]
-            .fillna("Brak sygnatury")
-            .astype(str)
-            .str.strip()
-        )
-
-    else:
-
-        df["sygnatura_clean"] = "Brak sygnatury"
-        col_sig = "sygnatura_clean"
-
-    # -------------------------------------------------------------------------
-    # POŁĄCZENIE Z BAZĄ DANYCH
-    # -------------------------------------------------------------------------
-
-    engine = connect_db()
-
-    if not engine:
-        return
-
-    # -------------------------------------------------------------------------
-    # KROK 3: ZASILANIE TABELI WYMIARU - KATEGORIE BRANŻOWE
-    # -------------------------------------------------------------------------
-
-    with engine.begin() as conn:
-
-        print(
-            "[3/5] Zasilanie tabeli wymiaru: kategorie_branzowe..."
-        )
-
-        for _, row in pd.DataFrame(
-            {
-                "nazwa_branzy": df[col_industry].unique()
-            }
-        ).iterrows():
-
-            conn.execute(
-                text(
-                    """
-                    INSERT INTO kategorie_branzowe (nazwa_branzy)
-                    VALUES (:nazwa)
-                    ON CONFLICT (nazwa_branzy) DO NOTHING;
-                    """
-                ),
-                {
-                    "nazwa": row["nazwa_branzy"]
-                }
+def load(accepted: list[Clause], total: int, path: Path, dsn: str) -> None:
+    """Ładuje dane w jednej transakcji i weryfikuje, czy wszystkie są w bazie."""
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    conn = psycopg2.connect(dsn)
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO importy (nazwa_pliku, sha256, n_wejsciowe,"
+                " n_zaakceptowane, n_odrzucone) VALUES (%s, %s, %s, %s, %s)"
+                " RETURNING id_importu",
+                (path.name, digest, total, len(accepted), total - len(accepted)),
             )
-
-        ind_map = pd.read_sql(
-            """
-            SELECT id_branzy, nazwa_branzy
-            FROM kategorie_branzowe;
-            """,
-            conn
-        )
-
-        ind_dict = dict(
-            zip(
-                ind_map["nazwa_branzy"],
-                ind_map["id_branzy"]
+            import_id = cur.fetchone()[0]
+            execute_values(
+                cur,
+                "INSERT INTO zrodla (nazwa_zrodla) VALUES %s ON CONFLICT DO NOTHING",
+                [(s,) for s in {c[2] for c in accepted}],
             )
-        )
-
-        # ---------------------------------------------------------------------
-        # KROK 4: ZASILANIE TABELI WYMIARU - DECYZJE UOKIK
-        # ---------------------------------------------------------------------
-
-        print(
-            "[4/5] Zasilanie tabeli wymiaru: decyzje_uokik..."
-        )
-
-        for _, row in pd.DataFrame(
-            {
-                "sygnatura": df[col_sig].unique()
-            }
-        ).iterrows():
-
-            conn.execute(
-                text(
-                    """
-                    INSERT INTO decyzje_uokik (sygnatura)
-                    VALUES (:sig)
-                    ON CONFLICT (sygnatura) DO NOTHING;
-                    """
-                ),
-                {
-                    "sig": row["sygnatura"]
-                }
+            cur.execute("SELECT nazwa_zrodla, id_zrodla FROM zrodla")
+            sources = dict(cur.fetchall())
+            execute_values(
+                cur,
+                "INSERT INTO klauzule (uuid_zenodo, tresc_klauzuli, id_zrodla,"
+                " id_importu) VALUES %s ON CONFLICT (uuid_zenodo) DO NOTHING",
+                [(key, text, sources[s], import_id) for key, text, s in accepted],
             )
-
-        sig_map = pd.read_sql(
-            """
-            SELECT id_decyzji, sygnatura
-            FROM decyzje_uokik;
-            """,
-            conn
-        )
-
-        sig_dict = dict(
-            zip(
-                sig_map["sygnatura"],
-                sig_map["id_decyzji"]
+            cur.execute(
+                "SELECT COUNT(*) FROM klauzule WHERE uuid_zenodo = ANY(%s::uuid[])",
+                ([c[0] for c in accepted],),
             )
-        )
-
-        # ---------------------------------------------------------------------
-        # POBRANIE DOMYŚLNEGO ARTYKUŁU KODEKSU CYWILNEGO
-        # ---------------------------------------------------------------------
-
-        art_res = conn.execute(
-            text(
-                """
-                SELECT id_artykulu
-                FROM artykuly_kc
-                WHERE numer_artykulu LIKE 'art. 385(1)%';
-                """
-            )
-        ).fetchone()
-
-        default_art_id = art_res[0] if art_res else 1
-
-        # ---------------------------------------------------------------------
-        # KROK 5: ZASILANIE TABELI FAKTÓW - KLAUZULE
-        # ---------------------------------------------------------------------
-
-        print(
-            "[5/5] Zasilanie tabeli faktów: klauzule..."
-        )
-
-        inserted_count = 0
-
-        for _, row in df.iterrows():
-
-            b_id = ind_dict.get(
-                row[col_industry]
-            )
-
-            s_id = sig_dict.get(
-                row[col_sig]
-            )
-
-            u_id = (
-                int(row[col_id])
-                if col_id
-                and pd.notnull(row[col_id])
-                and str(row[col_id]).isdigit()
-                else None
-            )
-
-            conn.execute(
-                text(
-                    """
-                    INSERT INTO klauzule (
-                        tresc_klauzuli,
-                        id_uokik_orig,
-                        id_branzy,
-                        id_artykulu,
-                        id_decyzji
-                    )
-                    VALUES (
-                        :tresc,
-                        :uokik_id,
-                        :b_id,
-                        :art_id,
-                        :s_id
-                    );
-                    """
-                ),
-                {
-                    "tresc": row[col_text],
-                    "uokik_id": u_id,
-                    "b_id": b_id,
-                    "art_id": default_art_id,
-                    "s_id": s_id
-                }
-            )
-
-            inserted_count += 1
-
-    # -------------------------------------------------------------------------
-    # PODSUMOWANIE PROCESU ETL
-    # -------------------------------------------------------------------------
-
-    print(
-        f"\n=== SUKCES ETL! Załadowano {inserted_count} "
-        "rekordów do bazy PostgreSQL w 3NF. ==="
-    )
+            in_db = cur.fetchone()[0]
+            if in_db != len(accepted):
+                raise RuntimeError(f"W bazie {in_db}, oczekiwano {len(accepted)}.")
+    finally:
+        conn.close()
 
 
-# =============================================================================
-# URUCHOMIENIE SKRYPTU
-# =============================================================================
+def main() -> int:
+    """Punkt wejścia CLI."""
+    parser = argparse.ArgumentParser(description="ETL Zenodo 11197764")
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--source", default=REGISTER, help="sourceName lub 'all'")
+    parser.add_argument("--log-dir", type=Path, default=Path("docs"))
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    try:
+        lines = read_lines(args.path)
+        accepted, rejected = transform(lines, args.source)
+        if len(lines) != len(accepted) + len(rejected):
+            raise RuntimeError("Bilans rekordów się nie zgadza.")
+        if not accepted:
+            raise RuntimeError("Brak rekordów do załadowania.")
+        args.log_dir.mkdir(parents=True, exist_ok=True)
+        with (args.log_dir / "etl_errors.log").open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["record_no", "uuid", "code"])
+            writer.writerows(rejected)
+        if not args.dry_run:
+            load(accepted, len(lines), args.path, os.getenv("DATABASE_URL", DEFAULT_DSN))
+    except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile,
+            psycopg2.Error) as exc:
+        print(f"BŁĄD: {exc}", file=sys.stderr)
+        return 1
+    print(f"wejściowe={len(lines)} zaakceptowane={len(accepted)} odrzucone={len(rejected)}")
+    print(dict(Counter(code for _, _, code in rejected)))
+    return 0
+
 
 if __name__ == "__main__":
-
-    file_arg = (
-        sys.argv[1]
-        if len(sys.argv) > 1
-        else "uokik_zenodo.csv"
-    )
-
-    run_etl(file_arg)
+    sys.exit(main())
